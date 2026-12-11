@@ -18,7 +18,7 @@ from cammy.util import shared_asset
 
 BANKS = ("surface", "fluorescence")
 SETTINGS = ("DATA_DIR", "CAMERA_OPTIONS", "FPS", "STREAM_STATS", "STREAM_STATS_INTERVAL", "PREVIEW_TIME_DOWNSAMPLE", "TUNE_DISPLAY",
-            "ARAVIS_BUFFER_SIZE", "GAIN_DB", "LIGHT_SETTLE_US", "ROI_WIDTH", "ROI_HEIGHT",
+            "ARAVIS_BUFFER_SIZE", "ZERO_COPY", "GAIN_DB", "LIGHT_SETTLE_US", "ROI_WIDTH", "ROI_HEIGHT",
             "ROI_HORIZONTAL", "ROI_VERTICAL", "SURFACE_TO_FLUORESCENCE_GAP_US",
             "SURFACE_EXPOSURE_US", "FLUORESCENCE_EXPOSURE_US", "SURFACE_VOLTAGE", "SURFACE_POLARITY",
             "FLUORESCENCE_VOLTAGE", "SURFACE_ILLUMINATION_PERCENT", "FLUORESCENCE_ILLUMINATION_PERCENT")
@@ -364,11 +364,13 @@ class TuneSession:
               help="Override STREAM_STATS for this session's per-camera stream logging.")
 @click.option("--stream-stats-interval", type=click.IntRange(1, 2**31 - 1),
               help="Override STREAM_STATS_INTERVAL (seconds between polls).")
+@click.option("--zero-copy/--no-zero-copy", default=None,
+              help="Override ZERO_COPY: view frames in the Aravis receive buffers instead of copying each one.")
 @click.option("--trigger-port", default="/dev/ttyACM0", show_default=True)
 @click.option("--surface-polarity", type=click.Choice(["low", "high"]),
               help="Override SURFACE_POLARITY, the D2 level that turns the surface light on.")
 @click.pass_context
-def tune(ctx, settings, mode, trigger_port, stream_stats, stream_stats_interval, display, surface_polarity):
+def tune(ctx, settings, mode, trigger_port, stream_stats, stream_stats_interval, zero_copy, display, surface_polarity):
     """Try trigger settings and measure acquisition drops in all three light modes."""
     path = settings or desktop_settings()
     if not path.is_file():
@@ -381,6 +383,10 @@ def tune(ctx, settings, mode, trigger_port, stream_stats, stream_stats_interval,
             if session.values["STREAM_STATS"] not in ("on", "off"):
                 raise ValueError("STREAM_STATS must be on or off.")
             stream_stats = session.values["STREAM_STATS"] == "on"
+        if zero_copy is None:
+            if session.values["ZERO_COPY"] not in ("on", "off"):
+                raise ValueError("ZERO_COPY must be on or off.")
+            zero_copy = session.values["ZERO_COPY"] == "on"
         display_stride = click.IntRange(0, 2**31 - 1).convert(session.values["PREVIEW_TIME_DOWNSAMPLE"], None, None)
         if display is not None:
             session.values["TUNE_DISPLAY"] = display
@@ -408,7 +414,7 @@ def tune(ctx, settings, mode, trigger_port, stream_stats, stream_stats_interval,
     ctx.invoke(preview, tuning=session, interface="aravis", hw_trigger=True, trigger_device="nucleo",
                display_time_downsample=display_stride,
                light_mode=session.mode, trigger_port=trigger_port, buffer_size=buffer_size, display_downsample=6, stream_stats=stream_stats,
-               stream_stats_interval=stream_stats_interval,
+               stream_stats_interval=stream_stats_interval, zero_copy=zero_copy,
                roi_width=int(session.values["ROI_WIDTH"]), roi_height=int(session.values["ROI_HEIGHT"]),
                roi_horizontal=session.values["ROI_HORIZONTAL"], roi_vertical=session.values["ROI_VERTICAL"],
                camera_options=str(camera_options.resolve()))

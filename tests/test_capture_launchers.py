@@ -252,6 +252,7 @@ class CaptureLauncherTests(unittest.TestCase):
         self.assertIn("# STREAM_STATS=on", upgraded)
         self.assertIn("# STREAM_STATS_INTERVAL=1", upgraded)
         self.assertIn("# ARAVIS_BUFFER_SIZE=512", upgraded)
+        self.assertIn("# ZERO_COPY=off", upgraded)
         self.assertIn("# RECORD_QUEUE_FRAMES=512", upgraded)
         self.install(desktop)
         self.assertEqual(settings.read_text(), upgraded)
@@ -261,6 +262,7 @@ class CaptureLauncherTests(unittest.TestCase):
         self.assertEqual(direct.returncode, 0, direct.stderr)
         self.assertEqual(result.stdout, direct.stdout)
         params = simple_preview.make_context("run", direct.stdout.splitlines()[2:]).params
+        self.assertFalse(params["zero_copy"])
         self.assertEqual(params["display_time_downsample"], 1)
         self.assertTrue(params["stream_stats"])
         self.assertEqual(params["shared_gui_cores"], 0)
@@ -272,6 +274,25 @@ class CaptureLauncherTests(unittest.TestCase):
         self.assertEqual(params["stream_stats_interval"], 5)
         self.assertEqual((params["shared_gui_cores"], params["writer_cores"], params["acquisition_cores"]), (1, 7, None))
         self.assertEqual((params["buffer_size"], params["record_queue_frames"]), (512, 512))
+
+    def test_zero_copy_setting_reaches_preview_and_record(self):
+        for setting, expected in [(None, False), ("on", True), ("off", False)]:
+            if setting is not None:
+                with self.settings.open("a") as f:
+                    f.write(f"ZERO_COPY={setting}\n")
+            for action in ("preview", "record"):
+                with self.subTest(setting=setting, action=action):
+                    result = self.launch("alternate", action)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    args = result.stdout.splitlines()[2:]
+                    self.assertEqual("--zero-copy" in args, expected)
+                    self.assertEqual(simple_preview.make_context("run", args).params["zero_copy"], expected)
+        with self.settings.open("a") as f:
+            f.write("ZERO_COPY=yes\n")
+        result = self.launch("alternate", "record")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ZERO_COPY must be on or off.", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_tight_alternation_reserves_time_for_both_lights_to_settle(self):
         with self.settings.open("a") as settings:

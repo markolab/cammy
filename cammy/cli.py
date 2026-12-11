@@ -86,6 +86,30 @@ def apply_transmission_stagger(cameras, step_us):
     return applied
 
 
+# Buffers a zero-copy reader, preview and GUI snapshot can hold at once, plus a few to receive into.
+ZERO_COPY_SPARE_BUFFERS = 8
+
+
+def check_zero_copy_buffers(buffer_size, record_queue_frames=0, writer_batch=0):
+    """Warn if zero-copy consumers can hold every receive buffer. Returns the smallest safe count."""
+    recording = 2 * record_queue_frames + writer_batch
+    needed = recording + ZERO_COPY_SPARE_BUFFERS
+    if buffer_size >= needed:
+        logger.info("--zero-copy: frames in use can hold up to %d of the %d receive buffers per camera",
+                    needed, buffer_size)
+    else:
+        holders = "the preview"
+        if recording:
+            holders = (f"recording ({recording}: 2 x --record-queue-frames {record_queue_frames} "
+                       f"+ {writer_batch} in the writer) and the preview")
+        logger.warning(
+            "--zero-copy: --buffer-size %d is too small. Receive buffers stay out of the stream while %s "
+            "hold their frames, so a backlog shows up as buffer underruns and missed frames. "
+            "Use --buffer-size %d or more%s.", buffer_size, holders, needed,
+            ", or lower --record-queue-frames" if recording else "")
+    return needed
+
+
 slider_defaults_min = {
     "default_value": 1800,
     "min_value": 0,
@@ -112,6 +136,10 @@ txt_pos = (25, 25)
 @cli.command(name="run", context_settings={'show_default': True})
 @click.option("--interface", type=click.Choice(["aravis", "fake_custom", "all"]), default="all")
 @click.option("--buffer-size", "-b", type=click.IntRange(min=1), default=5, help="Aravis receive buffers per camera (frames).")
+@click.option("--zero-copy", is_flag=True,
+              help="Aravis only: view each frame in its receive buffer instead of copying it. A buffer returns "
+                   "to the stream once the preview and recording drop the frame, so with --record set "
+                   "--buffer-size to at least 2 x --record-queue-frames + --frame-writer-batch-size + 8.")
 @click.option("--n-fake-cameras", type=int, default=1)
 @click.option("--record", is_flag=True, help="Save frames to disk")
 @click.option("--acquisition-cores", type=click.IntRange(min=1),
@@ -257,6 +285,7 @@ txt_pos = (25, 25)
 def simple_preview(
     interface: str,
     buffer_size: int,
+    zero_copy: bool,
     n_fake_cameras: int,
     camera_options: Optional[str],
     gain_db: Optional[float],
@@ -313,6 +342,8 @@ def simple_preview(
         raise click.UsageError("--gain-db requires a finite gain and an Aravis camera")
     if writer_cores is not None and not record:
         raise click.UsageError("--writer-cores requires --record")
+    if zero_copy and interface == "fake_custom":
+        raise click.UsageError("--zero-copy requires an Aravis camera")
     if share_gui_core and display_time_downsample != 0:
         raise click.UsageError("--share-gui-core requires --display-time-downsample 0")
     if share_gui_core and shared_gui_cores not in (None, 1):
@@ -362,6 +393,20 @@ def simple_preview(
     import datetime
     import zmq
     from cammy.camera.aravis import AravisCamera, acquisition_loop, set_receiver_realtime_priority
+
+    if zero_copy:
+        from cammy.camera.buffers import check_zero_copy_support
+
+        try:
+            check_zero_copy_support()
+        except RuntimeError as exc:
+            raise click.ClickException(f"--zero-copy is unavailable with this Aravis/PyGObject: {exc}") from exc
+        if record:
+            # The buffered writer copies each frame out as it arrives, so it holds one at a time.
+            check_zero_copy_buffers(buffer_size, record_queue_frames,
+                                    1 if writer_buffer_mib else frame_writer_batch_size)
+        else:
+            check_zero_copy_buffers(buffer_size)
 
     basedir = os.path.dirname(os.path.abspath(__file__))
     font_path = str(shared_asset("assets/OpenSans-VariableFont_wdth,wght.ttf"))
@@ -423,6 +468,7 @@ def simple_preview(
         record_counters=record_counters,
         buffer_size=buffer_size,
         fps_stride=fps_stride,
+        zero_copy=zero_copy,
     )
     if not cameras:
         raise click.ClickException(
@@ -446,6 +492,7 @@ def simple_preview(
         record_counters=record_counters,
         buffer_size=buffer_size,
         fps_stride=fps_stride,
+        zero_copy=zero_copy,
     )
     if not cameras:
         raise click.ClickException(

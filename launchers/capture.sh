@@ -67,6 +67,11 @@ case "$STREAM_STATS" in
     off) ;;
     *) die "STREAM_STATS must be on or off." ;;
 esac
+case "$ZERO_COPY" in
+    on) options+=(--zero-copy) ;;
+    off) ;;
+    *) die "ZERO_COPY must be on or off." ;;
+esac
 if [[ -n $GAIN_DB ]]; then options+=(--gain-db "$GAIN_DB"); fi
 options+=(--roi-width "$ROI_WIDTH" --roi-height "$ROI_HEIGHT"
           --roi-horizontal "$ROI_HORIZONTAL" --roi-vertical "$ROI_VERTICAL")

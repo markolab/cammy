@@ -291,6 +291,67 @@ occupancy, the number of times the receiver waited on a full pool, and the last
 and longest completed batch write in milliseconds. Batch timings exclude the
 final file sync.
 
+### Zero-copy acquisition
+
+By default each frame is copied out of its Aravis receive buffer as it is read.
+The copy and its allocation run while the reader holds Python's global
+interpreter lock, which all readers and the GUI share. Add `--zero-copy` to
+`cammy run`, or set `ZERO_COPY=on` in the launcher settings for Preview, Record
+and Tune, to skip that copy. `cammy tune --zero-copy` and `--no-zero-copy`
+override the setting for one session. The default is off.
+
+With the option on, Cammy allocates the receive buffers itself and each frame is
+a read-only view of the memory Aravis received it into. A buffer stays out of
+the stream, where Aravis cannot refill it, until everything that references the
+frame has dropped it: the reader, the preview, the recording queue and the
+writer's batch. With `WRITER_BUFFER_MIB=0` the pixels then reach `writev` without
+any copy in Python. With a positive `WRITER_BUFFER_MIB` the recording receiver
+still copies each frame into its pool, and the buffer returns as soon as that
+copy is done.
+
+Recording queues therefore use up receive buffers instead of separate memory.
+Per camera, recording can hold `2 × RECORD_QUEUE_FRAMES + FRAME_WRITER_BATCH_SIZE`
+buffers, and the reader and preview a few more. Startup logs this figure and
+warns when `--buffer-size` is less than that plus 8. Size the settings together:
+
+| `RECORD_QUEUE_FRAMES` | `FRAME_WRITER_BATCH_SIZE` | Smallest `ARAVIS_BUFFER_SIZE` | Receive memory per camera at 2000 × 1800 Mono8 |
+| --- | --- | --- | --- |
+| 512 | 20 | 1052 | 3.5 GiB |
+| 256 | 20 | 540 | 1.8 GiB |
+| 128 | 20 | 284 | 1.0 GiB |
+
+Aravis uses the buffers in rotation, so all of this memory is in use shortly
+after acquisition starts. In exchange, queued frames take no further memory.
+With enough buffers a recording stall behaves as before: the queue fills and
+rejected frames count as recording drops. With too few, the stream runs out of
+buffers first, and the stall shows up as underruns and missed frames instead.
+
+`--stream-stats` then adds two fields after the buffer queues. `held_buffers` is
+the number of receive buffers currently out of the stream because a frame still
+references them, and `held_peak` is the most seen so far. Free, queued and held
+buffers add up to `--buffer-size`, less any frame Aravis is filling. A peak close
+to `--buffer-size` together with rising underruns calls for more buffers or
+shorter recording queues.
+
+Changing the crop in Tune replaces the receive buffers. A preview frame from
+before the change stays readable until it is dropped, and its buffer never
+enters the resized stream. If a camera pads cropped rows, those frames are
+still copied to contiguous pixels, and a warning says so once per camera.
+
+On the first frame after each buffer allocation, Cammy compares the frame with
+Aravis's own copy of that buffer. If the installed Aravis and PyGObject did not
+receive into the supplied memory, it logs an error and that camera goes back to
+copying frames. The mode was developed against Aravis 0.8.31 and PyGObject 3.48.2.
+
+To compare on the rig, run Tune twice with identical settings and images off,
+and read reader CPU per thread (the terminal logs each acquisition TID) along
+with missed frames and underruns from the stream statistics:
+
+```sh
+cammy tune --mode alternate --display off --stream-stats --no-zero-copy
+cammy tune --mode alternate --display off --stream-stats --zero-copy
+```
+
 On normal shutdown, capture stops first, then recording queues drain and the
 final partial batch is written. Writers sync and close their own files before
 the program exits; this can take time while disk writes finish. Recording

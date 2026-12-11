@@ -226,6 +226,25 @@ class TuneTests(unittest.TestCase):
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertEqual(preview.call_args.kwargs["stream_stats"], expected)
 
+    def test_tune_zero_copy_follows_file_and_command_line(self):
+        for setting, flags, expected in [(None, [], False), ("on", [], True),
+                                         ("on", ["--no-zero-copy"], False), ("off", ["--zero-copy"], True)]:
+            with self.subTest(setting=setting, flags=flags):
+                if setting is not None:
+                    with self.settings.open("a") as f:
+                        f.write(f"ZERO_COPY={setting}\n")
+                with patch.object(cli.commands["run"], "callback") as preview:
+                    result = CliRunner().invoke(cli, ["tune", "--settings", str(self.settings), *flags])
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertIs(preview.call_args.kwargs["zero_copy"], expected)
+        with self.settings.open("a") as f:
+            f.write("ZERO_COPY=1\n")
+        with patch.object(cli.commands["run"], "callback") as preview:
+            result = CliRunner().invoke(cli, ["tune", "--settings", str(self.settings)])
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("ZERO_COPY must be on or off.", result.output)
+        preview.assert_not_called()
+
     def test_tune_stats_interval_setting_and_override(self):
         with self.settings.open("a") as f:
             f.write("STREAM_STATS_INTERVAL=5\n")

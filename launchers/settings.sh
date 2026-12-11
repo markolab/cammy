@@ -13,6 +13,7 @@ PREVIEW_TIME_DOWNSAMPLE=1       # Display every Nth new preview frame. 0 pauses 
 TUNE_DISPLAY=""                 # Tune only: on or off. Empty follows the preview setting (0 is off).
 
 ARAVIS_BUFFER_SIZE=512          # Receive buffers per camera in Preview, Record, and Tune (frames).
+ZERO_COPY=off                   # on: frames view the receive buffers, with no per-frame copy. Record then needs ARAVIS_BUFFER_SIZE of at least 2 x RECORD_QUEUE_FRAMES + FRAME_WRITER_BATCH_SIZE + 8.
 RECORD_QUEUE_FRAMES=512         # Record only. ZeroMQ queue limit per camera on each socket (frames).
 WRITER_BUFFER_MIB=0             # Extra raw pixel buffer per camera. Try 512 for two-thread recording.
 FRAME_WRITER_BATCH_SIZE=20      # Frames per disk write. 16 is 55 MiB at 2000 x 1800 Mono8.

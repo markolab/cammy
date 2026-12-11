@@ -6,6 +6,7 @@ import threading
 import sys
 import zmq
 from cammy.camera.base import CammyCamera
+from cammy.camera.buffers import ReceiveBufferPool
 from cammy.roi import set_region
 from pathlib import Path
 from typing import Optional
@@ -50,6 +51,10 @@ def set_receiver_realtime_priority(priority):
 # TODO:
 # 1) Get data from counters and append to timestamp file
 class AravisCamera(CammyCamera):
+    zero_copy = False
+    _pool = None  # Zero-copy only: the receive buffers of the current stream configuration.
+    _padding_copy_logged = False
+
     def __init__(
         self,
         id: Optional[str],
@@ -61,9 +66,11 @@ class AravisCamera(CammyCamera):
         pixel_format: str = "MONO16",
         fps_tau: float = 5,
         fps_stride: int = 1,
+        zero_copy: bool = False,
         **kwargs,
     ):
         super(CammyCamera, self).__init__()
+        self.zero_copy = zero_copy
         # prelims for using fake camera
         if fake_camera:
             Aravis.set_fake_camera_genicam_filename(os.getenv("FAKE_GENICAM_PATH"))
@@ -128,15 +135,28 @@ class AravisCamera(CammyCamera):
 
     def _allocate_stream_buffers(self):
         self._payload = self.camera.get_payload()
-        for _ in range(self.buffer_size):
-            self.stream.push_buffer(Aravis.Buffer.new_allocate(self._payload))
+        if self.zero_copy:
+            self._pool = ReceiveBufferPool(self.stream, self._payload, self.buffer_size)
+            self.logger.info("%s zero-copy receive pool: %d buffers of %d bytes (%.0f MiB)", self.id,
+                             self.buffer_size, self._payload, self.buffer_size * self._payload / 2**20)
+        else:
+            for _ in range(self.buffer_size):
+                self.stream.push_buffer(Aravis.Buffer.new_allocate(self._payload))
         x, y, self._width, self._height = self.camera.get_region()
         self.logger.info("%s ROI readback: Width=%d Height=%d OffsetX=%d OffsetY=%d (pixels)",
                          self.id, self._width, self._height, x, y)
 
+    def discard_stream_buffers(self):
+        """Stop the receive thread and empty the stream. Zero-copy frames already handed out stay readable."""
+        pool, self._pool = self._pool, None
+        if pool is None:
+            self.stream.stop_thread(True)
+        else:
+            pool.close()
+
     def change_region(self, region):
-        """Called with acquisition stopped and no reader holding a buffer."""
-        self.stream.stop_thread(True)  # Discard queued frames and free the old pool first.
+        """Called with acquisition stopped and no reader inside try_pop_frame."""
+        self.discard_stream_buffers()  # Discard queued frames and free the old pool first.
         try:
             set_region(self.camera, region)
             self._allocate_stream_buffers()
@@ -174,10 +194,13 @@ class AravisCamera(CammyCamera):
             packet_stats = f" resent_packets={resent} missing_packets={missing}"
         writer = getattr(self, "recorder", None)
         buffer_stats = getattr(writer, "buffer_statistics", None)
+        pool = self._pool
+        # Zero-copy: buffers out of the stream because the preview or recording still views them.
+        held = "" if pool is None else f" held_buffers={pool.held} held_peak={pool.peak_held}"
         self.logger.info(
-            "%s stream: free_buffers=%d queued_buffers=%d completed=%d failures=%d "
+            "%s stream: free_buffers=%d queued_buffers=%d%s completed=%d failures=%d "
             "underruns=%d acquired=%d missed=%d written=%d recording_drops=%d%s%s",
-            self.id, free, queued, completed, failures, underruns,
+            self.id, free, queued, held, completed, failures, underruns,
             self.frame_count, self.missed_frames, getattr(writer, "frames_written", 0),
             getattr(self, "recording_drops", 0), packet_stats, buffer_stats() if buffer_stats else "",
         )
@@ -188,6 +211,8 @@ class AravisCamera(CammyCamera):
         if buffer is None:
             return None, None
 
+        pool = self._pool
+        leased = False  # A leased buffer returns to the stream when the last view of its frame is dropped.
         try:
             status = buffer.get_status()
             if status != Aravis.BufferStatus.SUCCESS:
@@ -198,7 +223,12 @@ class AravisCamera(CammyCamera):
                     return None, None
                 raise RuntimeError(f"Did not understand status: {status}")
 
-            frame = self._array_from_buffer_address(buffer)
+            if pool is None:
+                frame = self._array_from_buffer_address(buffer)
+            else:
+                frame, leased = self._view_buffer(buffer, pool)
+                if frame is None:
+                    return None, None
             timestamp = buffer.get_timestamp()
             frame_id = buffer.get_frame_id()
             timestamps = {
@@ -208,7 +238,10 @@ class AravisCamera(CammyCamera):
                 "frame_id": frame_id,
             }
         finally:
-            self.stream.push_buffer(buffer)
+            if pool is None:
+                self.stream.push_buffer(buffer)
+            elif not leased:
+                pool.recycle(buffer)
 
         if isinstance(frame, tuple):
             for child_frame, camera in zip(frame[1:], self._spoof_cameras):
@@ -243,10 +276,7 @@ class AravisCamera(CammyCamera):
         return frame, timestamps
 
     # https://github.com/SintefManufacturing/python-aravis/blob/master/aravis.py#L180
-    def _array_from_buffer_address(self, buffer):
-        if not buffer:
-            return None
-
+    def _pixel_layout(self, buffer):
         pixel_format = buffer.get_image_pixel_format()
         bits_per_pixel = pixel_format >> 16 & 0xFF
         if pixel_format == Aravis.PIXEL_FORMAT_MONO_8:
@@ -255,20 +285,60 @@ class AravisCamera(CammyCamera):
             dtype = np.uint16
         else:
             raise RuntimeError(f"No unpacking strategy for {bits_per_pixel} bits with {pixel_format} format")
+        return dtype, bits_per_pixel // 8
 
+    def _array_from_buffer_address(self, buffer):
+        if not buffer:
+            return None
+
+        dtype, pixel_bytes = self._pixel_layout(buffer)
         height, width = buffer.get_image_height(), buffer.get_image_width()
         data = buffer.get_data()
-        row_bytes = width * (bits_per_pixel // 8)
+        row_bytes = width * pixel_bytes
         if len(data) > height * row_bytes and hasattr(buffer, "get_image_padding"):
             x_padding, _ = buffer.get_image_padding()
             if x_padding:
                 # Cropped rows may be padded on the wire. The raw file contains pixels only.
                 return np.ndarray((height, width), dtype=dtype, buffer=data,
-                                  strides=(row_bytes + x_padding, bits_per_pixel // 8)).copy()
+                                  strides=(row_bytes + x_padding, pixel_bytes)).copy()
         frame = np.frombuffer(data, dtype=dtype, count=height * width).reshape(height, width)
         # PyGObject returns an owned bytes snapshot; NumPy keeps it alive after
         # the Aravis buffer is recycled. Copy only if the binding returns mutable data.
         return frame if isinstance(data, bytes) else frame.copy(order="C")
+
+    def _view_buffer(self, buffer, pool):
+        """Zero-copy counterpart of _array_from_buffer_address. Returns (frame, leased)."""
+        dtype, pixel_bytes = self._pixel_layout(buffer)
+        block = pool.block(buffer)
+        if block is None:
+            # Only possible while the pool is being closed under a running reader.
+            self.logger.warning("%s: dropping a receive buffer that is not in the current pool", self.id)
+            return None, False
+        height, width = buffer.get_image_height(), buffer.get_image_width()
+        row_bytes = width * pixel_bytes
+        if block.nbytes > height * row_bytes and hasattr(buffer, "get_image_padding"):
+            x_padding, _ = buffer.get_image_padding()
+            if x_padding:
+                if not self._padding_copy_logged:
+                    self._padding_copy_logged = True
+                    self.logger.warning("%s: rows carry %d padding bytes, so zero-copy frames are still "
+                                        "copied to contiguous pixels", self.id, x_padding)
+                # The copy owns its pixels, so the caller returns the buffer straight away.
+                return np.ndarray((height, width), dtype=dtype, buffer=block,
+                                  strides=(row_bytes + x_padding, pixel_bytes)).copy(), False
+        frame = pool.lease(buffer, block, (height, width), dtype)
+        if not pool.verified:
+            # Once per pool: Aravis's own snapshot of the buffer must be what the frame views.
+            if bytes(buffer.get_data()[:frame.nbytes]) == frame.tobytes():
+                pool.verified = True
+            else:
+                self.logger.error("%s: Aravis did not receive into the memory supplied for zero-copy. "
+                                  "Copying frames instead", self.id)
+                self.zero_copy, self._pool = False, None
+                copied = self._array_from_buffer_address(buffer)
+                del frame  # Its lease returns the buffer, which the stream keeps using.
+                return copied, True
+        return frame, True
 
     def get_counter_parameters(self, counter_num):
         param_names = ["CounterEventSource", "CounterEventActivation"]
