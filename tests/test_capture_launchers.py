@@ -253,6 +253,7 @@ class CaptureLauncherTests(unittest.TestCase):
         self.assertIn("# STREAM_STATS_INTERVAL=1", upgraded)
         self.assertIn("# ARAVIS_BUFFER_SIZE=512", upgraded)
         self.assertIn("# ZERO_COPY=off", upgraded)
+        self.assertIn("# SOCKET_BUFFER_MIB=32", upgraded)
         self.assertIn("# RECORD_QUEUE_FRAMES=512", upgraded)
         self.install(desktop)
         self.assertEqual(settings.read_text(), upgraded)
@@ -274,6 +275,18 @@ class CaptureLauncherTests(unittest.TestCase):
         self.assertEqual(params["stream_stats_interval"], 5)
         self.assertEqual((params["shared_gui_cores"], params["writer_cores"], params["acquisition_cores"]), (1, 7, None))
         self.assertEqual((params["buffer_size"], params["record_queue_frames"]), (512, 512))
+
+    def test_socket_buffer_setting_reaches_preview_and_record(self):
+        for setting, expected in [(None, 32), ("0", 0), ("64", 64)]:
+            if setting is not None:
+                with self.settings.open("a") as f:
+                    f.write(f"SOCKET_BUFFER_MIB={setting}\n")
+            for action in ("preview", "record"):
+                with self.subTest(setting=setting, action=action):
+                    result = self.launch("alternate", action)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    params = simple_preview.make_context("run", result.stdout.splitlines()[2:]).params
+                    self.assertEqual(params["socket_buffer_mib"], expected)
 
     def test_zero_copy_setting_reaches_preview_and_record(self):
         for setting, expected in [(None, False), ("on", True), ("off", False)]:

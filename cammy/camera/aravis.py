@@ -48,10 +48,53 @@ def set_receiver_realtime_priority(priority):
             logger.info("Aravis receiver TID %d: SCHED_RR priority %d", tid, priority)
 
 
+def _net_core_bytes(name):
+    return int(Path("/proc/sys/net/core", name).read_text())
+
+
+def plan_receive_socket_buffer(requested):
+    """Decide the socket buffer to request for each GigE stream.
+
+    Returns (bytes to request, bytes each socket will hold). Requesting 0 leaves the
+    system default. The capacity is None where the kernel limits cannot be read.
+    """
+    try:
+        default, limit = _net_core_bytes("rmem_default"), _net_core_bytes("rmem_max")
+    except (OSError, ValueError):
+        return requested, None  # Not Linux.
+    granted = min(requested, limit)  # The kernel silently caps a request at net.core.rmem_max.
+    if granted <= default:
+        return 0, default  # A request would not enlarge the socket, and could shrink it.
+    return requested, granted
+
+
+def report_receive_socket_buffer(cameras, requested, capacity):
+    """Log once what GigE receive sockets can hold. Warn when the kernel will discard packets."""
+    payloads = [camera._payload for camera in cameras
+                if isinstance(camera, AravisCamera) and isinstance(camera.stream, Aravis.GvStream)]
+    if not payloads or capacity is None:
+        return
+    logger = logging.getLogger(__name__)
+    frame = max(payloads)
+    if capacity < requested:
+        logger.warning(
+            "GigE receive socket buffer: requested %d bytes per camera but the kernel allows %d. Packets that "
+            "arrive while a socket is full are discarded and show up as resent and missing packets. "
+            "Run: sudo sysctl -w net.core.rmem_max=%d", requested, capacity, requested)
+    elif capacity < frame:
+        logger.warning(
+            "GigE receive socket buffer: %d bytes per camera holds less than one %d-byte frame. Packets that "
+            "arrive while a socket is full are discarded. Use --socket-buffer-mib %d or more.",
+            capacity, frame, -(-frame // 2**20))
+    else:
+        logger.info("GigE receive socket buffer: %d bytes per camera (%.1f frames)", capacity, capacity / frame)
+
+
 # TODO:
 # 1) Get data from counters and append to timestamp file
 class AravisCamera(CammyCamera):
     zero_copy = False
+    socket_buffer_bytes = 0  # GigE only. 0 leaves the receive socket at the system default.
     _pool = None  # Zero-copy only: the receive buffers of the current stream configuration.
     _padding_copy_logged = False
 
@@ -67,10 +110,12 @@ class AravisCamera(CammyCamera):
         fps_tau: float = 5,
         fps_stride: int = 1,
         zero_copy: bool = False,
+        socket_buffer_bytes: int = 0,
         **kwargs,
     ):
         super(CammyCamera, self).__init__()
         self.zero_copy = zero_copy
+        self.socket_buffer_bytes = socket_buffer_bytes
         # prelims for using fake camera
         if fake_camera:
             Aravis.set_fake_camera_genicam_filename(os.getenv("FAKE_GENICAM_PATH"))
@@ -122,6 +167,10 @@ class AravisCamera(CammyCamera):
         )
         # Keep packet reception out of Python callbacks and the GIL.
         self.stream = self.camera.create_stream(None, None)
+        if self.socket_buffer_bytes and isinstance(self.stream, Aravis.GvStream):
+            # Aravis otherwise never sizes the socket. It applies this when the next frame starts.
+            self.stream.set_property("socket-buffer", Aravis.GvStreamSocketBuffer.FIXED)
+            self.stream.set_property("socket-buffer-size", self.socket_buffer_bytes)
         if requested_packet_size is not None:
             packet_size = self.camera.gv_get_packet_size()
             self.logger.info("%s GigE packet size: %d bytes", self.id, packet_size)

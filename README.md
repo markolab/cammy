@@ -263,6 +263,42 @@ and recordings save the applied `GevSCFTD` ticks in camera metadata. Omit the
 option to use the camera/TOML settings, or pass 0 for an all-zero comparison.
 Cammy restores the previous settings on normal exit.
 
+### GigE receive socket buffer
+
+Each GigE camera's packets wait in a kernel socket buffer until Aravis's receive
+thread collects them. Aravis leaves that buffer at the system default, about
+208 KiB on stock Linux, which is a small fraction of one frame. Whenever a
+receive thread is delayed for a fraction of a millisecond the kernel discards
+the packets that do not fit. This shows up as steadily rising `resent_packets`
+and `missing_packets` in the stream statistics, reception `failures`, and missed
+frames, with no sign of CPU overload.
+
+`cammy run --socket-buffer-mib 32` (the default) asks for 32 MiB per camera, and
+`SOCKET_BUFFER_MIB` sets it for Preview, Record and Tune. Linux grants at most
+`net.core.rmem_max`, so raise that limit once on the acquisition PC and keep it
+across reboots:
+
+```sh
+echo 'net.core.rmem_max=33554432' | sudo tee /etc/sysctl.d/90-cammy-gige.conf
+sudo sysctl --system
+```
+
+At startup Cammy logs the size each camera socket can hold. It warns, with the
+command to run, when the kernel limit is below the requested size, or when the
+buffer holds less than one frame. If the limit is no larger than the system
+default, Cammy leaves the socket alone instead of shrinking it. Set the option
+to 0 to keep the system default.
+
+To confirm on the rig, compare the kernel's count of packets discarded for lack
+of socket buffer space before and after a recording. It should barely move:
+
+```sh
+nstat -az UdpRcvbufErrors
+```
+
+This applies to Aravis's standard socket receive method, which is the one used
+when Cammy runs without root or `CAP_NET_RAW`.
+
 On Linux, use `--receiver-realtime-priority 10` to try `SCHED_RR` realtime
 scheduling for native GigE receiver threads. The default is 0 (disabled).
 Priority is applied once at startup without Python stream callbacks. Each

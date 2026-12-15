@@ -111,4 +111,4 @@ run_cammy "$cammy" run --hw-trigger --trigger-device nucleo --trigger-port /dev/
     --camera-options "$CAMERA_OPTIONS" --light-mode "$mode" --light-settle-us "$LIGHT_SETTLE_US" \
     --surface-illumination-percent "$SURFACE_ILLUMINATION_PERCENT" --fluorescence-illumination-percent "$FLUORESCENCE_ILLUMINATION_PERCENT" \
     --surface-polarity "$SURFACE_POLARITY" --surface-voltage "$SURFACE_VOLTAGE" --fluorescence-voltage "$FLUORESCENCE_VOLTAGE" --display-downsample 6 \
-    --buffer-size "$ARAVIS_BUFFER_SIZE" "${options[@]}"
+    --buffer-size "$ARAVIS_BUFFER_SIZE" --socket-buffer-mib "$SOCKET_BUFFER_MIB" "${options[@]}"

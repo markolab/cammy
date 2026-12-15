@@ -136,6 +136,9 @@ txt_pos = (25, 25)
 @cli.command(name="run", context_settings={'show_default': True})
 @click.option("--interface", type=click.Choice(["aravis", "fake_custom", "all"]), default="all")
 @click.option("--buffer-size", "-b", type=click.IntRange(min=1), default=5, help="Aravis receive buffers per camera (frames).")
+@click.option("--socket-buffer-mib", type=click.IntRange(0, 2047), default=32,
+              help="GigE receive socket buffer per camera in MiB. Linux grants at most net.core.rmem_max. "
+                   "0 keeps the system default.")
 @click.option("--zero-copy", is_flag=True,
               help="Aravis only: view each frame in its receive buffer instead of copying it. A buffer returns "
                    "to the stream once the preview and recording drop the frame, so with --record set "
@@ -285,6 +288,7 @@ txt_pos = (25, 25)
 def simple_preview(
     interface: str,
     buffer_size: int,
+    socket_buffer_mib: int,
     zero_copy: bool,
     n_fake_cameras: int,
     camera_options: Optional[str],
@@ -392,7 +396,12 @@ def simple_preview(
     import socket
     import datetime
     import zmq
-    from cammy.camera.aravis import AravisCamera, acquisition_loop, set_receiver_realtime_priority
+    from cammy.camera.aravis import (
+        AravisCamera, acquisition_loop, plan_receive_socket_buffer, report_receive_socket_buffer,
+        set_receiver_realtime_priority,
+    )
+
+    socket_buffer_request, socket_buffer_capacity = plan_receive_socket_buffer(socket_buffer_mib * 2**20)
 
     if zero_copy:
         from cammy.camera.buffers import check_zero_copy_support
@@ -469,6 +478,7 @@ def simple_preview(
         buffer_size=buffer_size,
         fps_stride=fps_stride,
         zero_copy=zero_copy,
+        socket_buffer_bytes=socket_buffer_request,
     )
     if not cameras:
         raise click.ClickException(
@@ -493,6 +503,7 @@ def simple_preview(
         buffer_size=buffer_size,
         fps_stride=fps_stride,
         zero_copy=zero_copy,
+        socket_buffer_bytes=socket_buffer_request,
     )
     if not cameras:
         raise click.ClickException(
@@ -550,6 +561,7 @@ def simple_preview(
         for camera in cameras.values():
             camera.initialize_acquisition_stream()
     set_receiver_realtime_priority(receiver_realtime_priority)
+    report_receive_socket_buffer(cameras.values(), socket_buffer_mib * 2**20, socket_buffer_capacity)
     for i, (k, v) in enumerate(cameras.items()):
         feature_dct = v.get_all_features()
         if k in transmission_delays:

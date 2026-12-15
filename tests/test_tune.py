@@ -226,6 +226,22 @@ class TuneTests(unittest.TestCase):
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertEqual(preview.call_args.kwargs["stream_stats"], expected)
 
+    def test_socket_buffer_size_from_settings(self):
+        for value, expected in [(None, 32), ("0", 0), ("64", 64), ("-1", None), ("big", None)]:
+            with self.subTest(value=value):
+                if value is not None:
+                    with self.settings.open("a") as f:
+                        f.write(f"SOCKET_BUFFER_MIB={value}\n")
+                with patch.object(cli.commands["run"], "callback") as preview:
+                    result = CliRunner().invoke(cli, ["tune", "--settings", str(self.settings)])
+                if expected is None:
+                    self.assertNotEqual(result.exit_code, 0)
+                    self.assertIn("SOCKET_BUFFER_MIB", result.output)
+                    preview.assert_not_called()
+                else:
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertEqual(preview.call_args.kwargs["socket_buffer_mib"], expected)
+
     def test_tune_zero_copy_follows_file_and_command_line(self):
         for setting, flags, expected in [(None, [], False), ("on", [], True),
                                          ("on", ["--no-zero-copy"], False), ("off", ["--zero-copy"], True)]:
